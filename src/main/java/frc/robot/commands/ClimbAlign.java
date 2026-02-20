@@ -12,6 +12,8 @@ import static frc.robot.subsystems.vision.VisionConstants.*;
 import edu.wpi.first.math.controller.PIDController;
 import edu.wpi.first.math.controller.SimpleMotorFeedforward;
 import edu.wpi.first.math.geometry.Pose2d;
+import edu.wpi.first.math.geometry.Rotation2d;
+import edu.wpi.first.math.kinematics.SwerveModuleState;
 import edu.wpi.first.wpilibj2.command.Command;
 import frc.robot.subsystems.Climb;
 import frc.robot.subsystems.DistanceCaching;
@@ -51,6 +53,7 @@ public class ClimbAlign extends Command {
   int time = 0;
   boolean isFirstTime = false;
   long startOfTransition = 0;
+  private ClimbParams cachedParams = null;
 
   @Override
   public void initialize() {
@@ -68,12 +71,16 @@ public class ClimbAlign extends Command {
     xFF.setKs(xFFKs);
     omegaFF.setKs(omegaFFKs);
     omegaPID.setI(omegaPIDI);
+    cachedParams = null;
     // doneAligningToStart = false;
   }
 
   // Called every time the scheduler runs while the command is scheduled.
   private boolean isDone = false;
-  // 0 = x & omega   1 = turn wheels to 90deg   2 = y
+  // State Machine:
+  // 0 = Align X & Omega (Rotation)
+  // 1 = Rotate wheels to 270 degrees (stationary)
+  // 2 = Align Y using side distance sensor
   private int state = 0;
   // private boolean omegaPassed1, yPassed, xPassed = false;
 
@@ -100,7 +107,12 @@ public class ClimbAlign extends Command {
     boolean yEnabled = true;
     boolean omegaEnabled = true;
     Pose2d currPose = s_drive.getPose();
-    ClimbParams climbParams = new ClimbParams(currPose);
+    ClimbParams climbParams;
+    if (cachedParams != null) {
+      climbParams = cachedParams;
+    } else {
+      climbParams = new ClimbParams(currPose);
+    }
     // DistanceCaching distCache = climbParams.getDistCache();
     DistanceCaching distCache = s_climb.getDistanceCacheBack();
     if (climbParams.getIsFront()) {
@@ -167,7 +179,14 @@ public class ClimbAlign extends Command {
     if (state == 2 || (state == 1 && System.currentTimeMillis() - startOfTransition > 1000)) {
       state = 2;
     } else if (doneFirstStage || state == 1) {
-      state = 1;
+      if (state != 1) { // Transitioning from State 0 to State 1
+        state = 1;
+        // GUARDRAIL: Cache ClimbParams when we finish X/Omega alignment.
+        // This ensures that even if pose estimation drifts during the subsequent steps,
+        // our movement direction multipliers (step2YMultiplier) remain constant.
+        // This prevents the "rapid reversal" caused by sign flipping.
+        cachedParams = climbParams;
+      }
       if (isFirstTime) {
         isFirstTime = false;
         startOfTransition = System.currentTimeMillis();
@@ -179,18 +198,29 @@ public class ClimbAlign extends Command {
     if (state == 1) {
       passingX = 0;
       passingOmega = 0;
-      passingY = 0; // Set later
+      passingY = 0;
+      // Rotation logic handled below
     } else if (state == 2) {
       passingX = 0;
       passingOmega = 0;
       Logger.recordOutput(loggingPrefix + "step1Done", true);
-      double deltaY = sideDistCache.getDistanceFiltered() * -directionMult; // .4064=16in to m
-      passingY = -deltaY * climbParams.getStep2YMultiplier();
-      Logger.recordOutput(loggingPrefix + "yDone", false);
-      if (Math.abs(deltaY) <= stoppingDist) {
-        Logger.recordOutput(loggingPrefix + "yDone", true);
-        isDone = true;
-        passingY = 0;
+
+      // GUARDRAIL: Check if sensor measurements are valid
+      if (!sideDistCache.measurementsValid()) {
+         Logger.recordOutput(loggingPrefix + "SensorInvalid", true);
+         passingY = 0; // Stop if sensor is invalid
+         // Potentially we should not set isDone=true here, just wait?
+      } else {
+        double deltaY = sideDistCache.getDistanceFiltered() * -directionMult; // .4064=16in to m
+        passingY = -deltaY * climbParams.getStep2YMultiplier();
+        Logger.recordOutput(loggingPrefix + "yDone", false);
+        // GUARDRAIL: We rely on cachedParams to ensure we don't flip direction.
+
+        if (Math.abs(deltaY) <= stoppingDist) {
+          Logger.recordOutput(loggingPrefix + "yDone", true);
+          isDone = true;
+          passingY = 0;
+        }
       }
     }
 
@@ -206,14 +236,20 @@ public class ClimbAlign extends Command {
     Logger.recordOutput(loggingPrefix + "controllers/x/ffVolts", ffVoltsX);
     xSupplier = () -> pidVoltsX + ffVoltsX;
 
+    // Calculate Y PID output
     double pidVoltsY = yPID.calculate(passingY, 0);
     double ffVoltsY = yFF.calculate(passingY, 0) * -1;
-    Logger.recordOutput(loggingPrefix + "controllers/y/pidVolts", 0);
-    Logger.recordOutput(loggingPrefix + "controllers/y/ffVolts", 0);
-    ySupplier = () -> pidVoltsY + ffVoltsY;
-    if (state == 1) {
-      ySupplier = () -> 0.1;
+    Logger.recordOutput(loggingPrefix + "controllers/y/pidVolts", pidVoltsY);
+    Logger.recordOutput(loggingPrefix + "controllers/y/ffVolts", ffVoltsY);
+
+    // GUARDRAIL: If we are in state 2 (Y Align) and sensor is invalid, FORCE STOP.
+    // Even if passingY is 0, accumulated I-term might cause movement.
+    if (state == 2 && !sideDistCache.measurementsValid()) {
+        ySupplier = () -> 0;
+    } else {
+        ySupplier = () -> pidVoltsY + ffVoltsY;
     }
+
     if (!yEnabled) {
       ySupplier = () -> 0;
     }
@@ -228,8 +264,20 @@ public class ClimbAlign extends Command {
     Logger.recordOutput(loggingPrefix + "passing/omegaPassing", passingOmega);
     Logger.recordOutput(loggingPrefix + "passing/yPassing", passingY);
 
-    // omegaPassed = omegaPassed && time < 100; // bad practice, but its fine :)
-    joystickDriveRelativeCustom(s_drive, xSupplier, ySupplier, turnCommandSupplier, shouldTurn);
+    if (state == 1) {
+        // STEP 1 (Revised): ROTATE WHEELS IN PLACE
+        // We command the swerve modules to rotate to 270 degrees with 0 speed.
+        // This ensures that when we start y-alignment, the wheels are already oriented,
+        // preventing the "lost sensor" issue caused by robot rotation at the start of y-move.
+        SwerveModuleState[] states = new SwerveModuleState[4];
+        for (int i = 0; i < 4; i++) {
+            states[i] = new SwerveModuleState(0, Rotation2d.fromDegrees(270));
+        }
+        s_drive.runModuleStates(states);
+    } else {
+        // omegaPassed = omegaPassed && time < 100; // bad practice, but its fine :)
+        joystickDriveRelativeCustom(s_drive, xSupplier, ySupplier, turnCommandSupplier, shouldTurn);
+    }
     Logger.recordOutput(loggingPrefix + "Xdist", xDist);
   }
 
